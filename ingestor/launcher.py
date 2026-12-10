@@ -51,6 +51,9 @@ def start_collecting(config=None):
     # The callback for when the client receives a CONNACK response from the server.
 
     def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            logger.error(f"MQTT connection refused: {reason_code}")
+            return
         logger.info(f"Connected with result code {reason_code}")
         # Subscribing in on_connect() means that if we lose the connection and
         # reconnect then subscriptions will be renewed.
@@ -95,11 +98,23 @@ def start_collecting(config=None):
     mqtt_client.tls_set_context(ssl.create_default_context())
     mqtt_client.connect(**config['mqtt']['connection']["server"], keepalive = 30)
     # Process network traffic, dispatch callbacks and handle reconnecting on
-    # every iteration. The work loop is the heartbeat source: beat() must run
-    # here (not in a side thread) so a hung loop stops the heartbeat.
+    # every iteration (paho's loop() never reconnects by itself). The work loop
+    # is the heartbeat source: beat() must run here (not in a side thread) so a
+    # hung loop stops the heartbeat. beat() only once the broker accepted the
+    # session (is_connected): reconnect() returns before CONNACK, so a
+    # connect/refuse flap must not keep the heartbeat fresh.
     while True:
-        beelib.beeheartbeat.beat()
-        mqtt_client.loop(timeout=10)
+        rc = mqtt_client.loop(timeout=10)
+        if rc == mqtt.MQTTErrorCode.MQTT_ERR_SUCCESS:
+            if mqtt_client.is_connected():
+                beelib.beeheartbeat.beat()
+            continue
+        logger.warning(f"MQTT error: {rc}")
+        try:
+            mqtt_client.reconnect()
+        except Exception as e:
+            logger.warning(f"MQTT error: {e}")
+        time.sleep(4)
 
 
 if __name__ == "__main__":
@@ -116,6 +131,8 @@ if __name__ == "__main__":
             try:
                 start_collecting(**args.__dict__)
                 break
-            except Exception as e:
-                logger.debug(f"connecition error: {e}")
+            except Exception:
+                logger.exception(f"connection error (attempt {attempt + 1}/5)")
                 time.sleep(4)
+        else:
+            raise SystemExit("could not connect to MQTT broker after 5 attempts")
